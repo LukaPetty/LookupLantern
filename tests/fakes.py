@@ -16,12 +16,20 @@ answers = []  # what the search provider says, one entry per search
 checked = []  # addresses shown to the app's own check
 refused_by_app = set()
 permitted = {'value': True}
+memories = []  # what the app has saved about the person; None: it cannot be read
+broken = {'memories': False}
 
 
 class Config:
     @staticmethod
     async def get(key, default=None):
         return config.get(key, default)
+
+
+class Memories:
+    @staticmethod
+    async def get_memories_by_user_id(user_id):
+        return None if broken['memories'] else [types.SimpleNamespace(content=text) for text in memories]
 
 
 async def search_web(query, count=None, __request__=None, __user__=None):
@@ -56,14 +64,16 @@ async def get_updated_tool_function(function, extra_params):
 def reset():
     config.clear()
     config.update({'web.search.enable': True, 'web.search.engine': 'example_provider', 'user.permissions': {}})
-    for item in (searches, answers, checked, refused_by_app):
+    for item in (searches, answers, checked, refused_by_app, memories):
         item.clear()
     permitted['value'] = True
+    broken['memories'] = False
 
 
 def load(name):
     contents = {
         'open_webui.models.config': {'Config': Config},
+        'open_webui.models.memories': {'Memories': Memories},
         'open_webui.retrieval.web.utils': {'validate_url': validate_url},
         'open_webui.tools.builtin': {'search_web': search_web},
         'open_webui.utils.access_control': {'has_permission': has_permission},

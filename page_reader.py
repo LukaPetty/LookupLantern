@@ -1,7 +1,7 @@
 """
 title: LookupLantern page reader
 description: Search with your own search provider, then read only the parts of a page that match the question.
-version: 0.1.0
+version: 0.2.0
 license: MIT
 required_open_webui_version: 0.12.5
 """
@@ -25,6 +25,7 @@ import aiohttp
 from aiohttp.abc import AbstractResolver
 from bs4 import BeautifulSoup, NavigableString
 from open_webui.models.config import Config
+from open_webui.models.memories import Memories
 from open_webui.retrieval.web.utils import validate_url
 from open_webui.tools.builtin import search_web
 from open_webui.utils.access_control import has_permission
@@ -33,7 +34,7 @@ from yarl import URL
 
 log = logging.getLogger(__name__)
 
-USER_AGENT = 'Mozilla/5.0 (compatible; LookupLantern/0.1; reads single pages for a person who asked)'
+USER_AGENT = 'Mozilla/5.0 (compatible; LookupLantern/0.2; reads single pages for a person who asked)'
 MAX_REDIRECTS = 5
 MAX_PDF_PAGES = 80
 MAX_TEXT = 800_000  # characters of one page that are searched for matching parts
@@ -464,14 +465,14 @@ SECRET = (r'\bBearer\s+(?=\S*\d)\S{12,}|\b(?:sk|pk|ghp|gho|xox[abp])[-_][A-Za-z0
           r'|\b(?:password|passwd|api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*\S+')
 
 # Cyrillic and Greek letters that look like Latin ones. Accents are taken off separately.
-LOOK_ALIKES = str.maketrans('авеіјкмнорѕстухԁԛԝһӏαβγεικνορτυχ', 'abeijkmhopsctyxdqwhlabyeikvoptux')
+LOOK_ALIKES = str.maketrans('авеіјкмнорѕстухԁԛԝһӏαβγεικνορτυχıłøđ', 'abeijkmhopsctyxdqwhlabyeikvoptuxilod')
 
 
 def plain_forms(text):
     """The text as it is, and as a reader would take it: percent codes undone, look-alike letters and odd widths made
     plain, quotes, brackets and invisible characters gone, and s p a c e d letters joined."""
     decoded = text
-    for _ in range(4):  # an address can be coded more than once
+    for _ in range(12):  # an address can be coded more than once
         again = unquote_plus(decoded)
         if again == decoded:
             break
@@ -504,13 +505,66 @@ EVERYDAY = """
 """
 
 
+# A single month or weekday gives nothing away either. A day of a month is looked at as a date.
+MONTHS = 'january february march april may june july august september october november december'.split()
+CALENDAR = {*MONTHS, *'monday tuesday wednesday thursday friday saturday sunday'.split()}
+
+# A memory with one of these words is about the person's own life. Its names stay held back, even when a web page has them too.
+OWN_LIFE = re.compile(r'(?i)\b(?:live[sd]?|living|born|moved|from|home|house|address|works?|working|employer|job|school|name|named|called|'
+                      r'married|partner|wife|husband|sons?|daughters?|child|children|mother|father|parents?|sisters?|brothers?|friends?|'
+                      r'banks?|phone|birthday)\b')
+
+# Questions about the person's own area. English only.
+LOCAL = re.compile(r"(?i)\b(?:near(?:by|est)? (?:me|us|here)|nearby|nearest|closest|around here|in town|(?:my|our) (?:area|town|city|"
+                   r"neighbou?rhood)|weather|forecast|(?:will|going to) (?:it )?(?:rain|snow)|(?:store|shop|opening) hours|open (?:now|today|"
+                   r"tonight|late)|restaurants?|delivery|things to do|traffic|local (?:news|events?|shops?|stores?))\b")
+
+
 def names_in(block):
-    """Words with a capital letter inside a sentence, and longer numbers."""
+    """Words with a capital letter, and longer numbers. The first word of a sentence always has a capital, so there it only
+    counts when it is used like a name."""
     found = set()
     for sentence in re.split(r'\n|(?<=[.!?])\s', block):
         tokens = re.findall(r'[^\W_]+', sentence)
-        found.update(token for n, token in enumerate(tokens) if token[0].isupper() and n or token.isdigit() and len(token) > 2)
+        found.update(token for n, token in enumerate(tokens)
+                     if token[0].isupper() and n and not (len(token) < 3 and token.isupper()) or token.isdigit() and len(token) > 2)
+        first = re.match(r"[\W_]*([^\W\d_]{2,})(?=['’]s\b| (?:is|was|has|had|likes|lives|works|goes|turned|and [A-Z]))", sentence)
+        if first and first[1][0].isupper() and first[1].lower() not in ('he', 'she', 'they', 'it', 'this', 'that', 'there', 'who'):
+            found.add(first[1])
     return found
+
+
+def amounts_in(text):
+    """Numbers of four or more digits, however they are grouped: 52,000 and 52k, 555-0142 and 555 01 42."""
+    found = {re.sub(r'\D', '', run) for run in re.findall(r'\d(?:[\d ,.()/+-]*\d)?', text)}
+    found |= {str(round(float(n) * 1000)) for n in re.findall(r'(?i)(?<![\w.])(\d{1,3}(?:\.\d+)?) ?k\b', text)}
+    return {number for number in found if len(number) > 3}
+
+
+def dates_in(text):
+    """{(month, day)} in the usual ways of writing one. 3/4 can be two dates, so both are returned."""
+    name = '(' + '|'.join(month[:3] for month in MONTHS) + r')[a-z]*\.?'
+    number = {month[:3]: n for n, month in enumerate(MONTHS, 1)}
+    text = text.lower()
+    found = {(number[m], int(d)) for m, d in re.findall(rf'\b{name} (\d{{1,2}})(?:st|nd|rd|th)?\b', text)}
+    found |= {(number[m], int(d)) for d, m in re.findall(rf'\b(\d{{1,2}})(?:st|nd|rd|th|\.)?(?: of)? {name}\b', text)}
+    found |= {(int(m), int(d)) for m, d in re.findall(r'\b\d{4}-(\d\d)-(\d\d)\b', text)}
+    for a, b in re.findall(r'(?<![\d/.-])(\d{1,2})[/.](\d{1,2})(?:[/.](?:\d{4}|\d\d))?(?![\d/])', text):
+        found |= {(int(a), int(b)), (int(b), int(a))}
+    return {(month, day) for month, day in found if 0 < month < 13 and 0 < day < 32}
+
+
+def ages_in(text):
+    """Ages that are written as such: 8 years old, 8-year-old, aged 8, age 8."""
+    found = re.findall(r'(?i)\b(\d{1,3})[ -]?(?:years?|yrs?)[ -]?olds?\b|\bage[ds]?:? (\d{1,3})\b', text)
+    return {int(number) for pair in found for number in pair if number}
+
+
+def ages_known(text):
+    """The ages in memories, and the ones that follow from a year of birth."""
+    born = re.findall(r'(?i)\b(?:born|birthday|birth)\b[^\n]*?\b((?:19|20)\d\d)\b', text)
+    years = {dt.date.today().year - int(year) for year in born}
+    return ages_in(text) | {age - before for age in years for before in (0, 1)}
 
 
 def plain_words(text):
@@ -522,9 +576,10 @@ def failed(error, instruction, **more):
     return json.dumps({'ok': False, 'error': error, **more, 'instruction': instruction}, ensure_ascii=False)
 
 
-FROM_MEMORY = ('words_from_memories', 'This was not sent, because it holds words that are only known from saved memories about the '
-               'person. Try again with only words from their question and from the lookups. If it needs a private detail, such as a town, '
-               'ask the person to write it.')
+FROM_MEMORY = ('words_from_memories', 'This was not sent, because it holds something that is only known from saved memories about the '
+               'person. Try again with only words from their question and from the lookups. Do not describe the detail in other words. If it '
+               'is needed, such as a town, ask the person to write it, and do not repeat it yourself.')
+HELD_BACK = 'A lookup was held back: it had something from your saved memories in it that you did not type.'
 
 
 def items(text):
@@ -552,6 +607,9 @@ class Tools:
             'at capitalised words and longer numbers.')
         memory_tags: str = Field(
             'memory_context, memories, memory, user_memories, relevant_memories', description='Tags of the blocks that hold saved memories.')
+        private_tools: str = Field(
+            'search_chats, view_chat, search_notes, view_note, search_calendar_events',
+            description='Tools whose answers are treated like saved memories: names and numbers in them are held back.')
         minor_sections: str = Field(
             'references, notes, citations, footnotes, external links, further reading, see also, bibliography, sources, works cited',
             description='Section titles that count less, because they repeat the words of the question without answering it.')
@@ -566,6 +624,10 @@ class Tools:
                 except re.error as error:
                     raise ValueError(f'"{pattern}" is not a regular expression: {error}') from None
             return value
+
+    class UserValves(BaseModel):
+        area: str = Field('', description='Optional: your town or region, such as "Exampleton, Norland". If you write it here, it may be sent in '
+                          'searches when you ask about something local, such as the weather. Empty: it is only sent when you type it.')
 
     def __init__(self):
         self.valves = self.Valves()
@@ -582,44 +644,117 @@ class Tools:
     def _chat(self, metadata, user):
         """What the lookups of this chat have found. The app shows a tool only the messages from before the answer began."""
         key = (user or {}).get('id'), (metadata or {}).get('chat_id')
+        new = {'words': set(), 'links': set(), 'memories': OrderedDict()}
         if not all(key):
-            return {'words': set(), 'links': set()}
-        chat = self._chats.setdefault(key, {'words': set(), 'links': set()})
+            return new
+        chat = self._chats.setdefault(key, new)
         self._chats.move_to_end(key)
         while len(self._chats) > 100:
             self._chats.popitem(last=False)
         return chat
 
-    def _from_memories(self, text, messages, metadata, user):
-        """True when a search or address holds a word that is only known from saved memories."""
+    async def _known_privately(self, messages, metadata, user):
+        """(memory blocks the model sees or saw in this chat, other private text): all saved memories and answers of private tools."""
+        tags = items(self.valves.memory_tags)
+        shown = self._chat(metadata, user)['memories']
+        for message in messages or []:
+            for block in added_blocks(content_text(message), tags):
+                shown[block] = True
+                shown.move_to_end(block)
+        while len(shown) > 20:
+            shown.popitem(last=False)
+        other = []
+        if (user or {}).get('id'):  # the app shows the model a selection, and an earlier answer may have used another one
+            saved = await Memories.get_memories_by_user_id(user['id'])
+            if saved is None:
+                raise RuntimeError('memories could not be read')
+            other += [str(memory.content) for memory in saved]
+        private = set(items(self.valves.private_tools))
+        names = {call.get('id'): (call.get('function') or {}).get('name') for m in messages or [] for call in m.get('tool_calls') or []}
+        other += [content_text(m) for m in messages or [] if m.get('role') == 'tool' and names.get(m.get('tool_call_id')) in private]
+        return list(shown), other
+
+    async def _from_memories(self, text, messages, metadata, user):
+        """True when a search or address holds something that is only known from saved memories.
+
+        Every unusual word counts when the model has the memory in front of it. Of the other memories only names, numbers,
+        dates and ages count: with all their words, too many ordinary searches would be stopped."""
         valves = self.valves
-        tags = items(valves.memory_tags)
-        blocks = [block for m in messages or [] for block in added_blocks(content_text(m), tags)]
-        if valves.memory_check == 'off' or not blocks:
+        if valves.memory_check == 'off':
             return False
-        added = items(valves.added_text_tags) + tags
-        typed = [without_added_text(content_text(m), added) for m in messages if m.get('role') == 'user']
+        blocks, other = await self._known_privately(messages, metadata, user)
+        if not blocks and not other:
+            return False
+        added = items(valves.added_text_tags) + items(valves.memory_tags)
+        typed = [without_added_text(content_text(m), added) for m in messages or [] if m.get('role') == 'user']
         if typed:  # the newest message as typed: an add-on may have changed the one in the list
             typed[-1] = typed_question(metadata, messages, added)
         chat = self._chat(metadata, user)
         if text in chat['links'] or any(text in message for message in typed):  # an address that was found or given
             return False
+        return await asyncio.to_thread(self._tells, text, blocks, other, typed, chat, user or {})
+
+    def _tells(self, text, blocks, other, typed, chat, user):
         year = dt.date.today().year
-        known = set(words(EVERYDAY)) | {str(y) for y in (year - 1, year, year + 1)} | chat['words']
-        known |= {stem(word.lower()) for word in items(valves.ignored_words)}
-        for message in typed:
-            known |= plain_words(message)
-        names = plain_words(' '.join(name for block in blocks for name in names_in(block))) - known
-        held = names if valves.memory_check == 'names' else set().union(*map(plain_words, blocks)) - known
-        held = {word for word in held if len(word) > 2 or re.match(f'[{PAIRED}]', word)}
-        hits = held & plain_words(text)
+        said, plain = '\n'.join(typed), plain_forms(text)[-1]
+        known = set(words(EVERYDAY)) | {stem(day) for day in CALENDAR} | {str(y) for y in (year - 1, year, year + 1)}
+        known |= {stem(word.lower()) for word in items(self.valves.ignored_words)} | plain_words(said)
+        area = getattr(user.get('valves'), 'area', '') or ''
+        if area and typed and LOCAL.search(typed[-1]):
+            known |= plain_words(area)
+        private = '\n'.join(blocks + other)
+        lines = [line for line in re.split(r'\n|(?<=[.!?])\s', private) if line.strip()]
+        own = plain_words(' '.join(name for line in lines if OWN_LIFE.search(line) for name in names_in(line))) - known
+        names = own | plain_words(' '.join(names_in(private))) - known - chat['words']
+        known |= chat['words'] - own
+        held = set(names)
+        if self.valves.memory_check == 'all words':
+            held |= {word for word in set().union(*map(plain_words, blocks)) - known if len(word) > 2 or re.match(f'[{PAIRED}]', word)}
+        sent = plain_words(text)
+        hits = held & sent
         if any(not re.match(f'[{PAIRED}]', word) for word in hits) or len(hits) > 1:  # one pair of characters says little
             return True
-        together = re.sub(r'[\W_]+', '', plain_forms(text)[-1])  # a name that is part of a longer word, or taken apart
-        return any(len(name) > 4 and name in together for name in names)
+        # Numbers, dates and ages in another form than in the memory.
+        if amounts_in(plain) & (amounts_in(private) - amounts_in(said) - {str(y) for y in (year - 1, year, year + 1)}):
+            return True
+        if dates_in(plain) & (dates_in(private) - dates_in(said)):
+            return True
+        if ages_in(plain) & ages_known(private) - {int(n) for n in re.findall(r'(?<!\d)\d{1,3}(?!\d)', said)}:
+            return True
+        # A name that is part of a longer word, or taken apart.
+        order = [stem(word) for word in re.findall(r'[^\W_]+', plain)]
+        fresh, whole = ''.join(word if word not in known else ' ' for word in order), ''.join(order)
+        for name in names:
+            if len(name) > 4 and (name in fresh or name in whole and any(w in name and w not in known for w in order)):
+                return True
+        if self.valves.memory_check == 'all words':
+            # Another form of a held word: allergic and allergy.
+            root = {word[:6] for word in held if len(word) > 5 and word.isalpha()} - {word[:6] for word in known}
+            if any(word[:6] in root for word in sent if len(word) > 5):
+                return True
+        return False
+
+    async def _tell(self, emitter, note):
+        """A short line above the answer. It never says what was held back."""
+        try:
+            if emitter:
+                await emitter({'type': 'status', 'data': {'description': note, 'done': True}})
+        except Exception:
+            pass
+
+    async def _refusal(self, text, messages, metadata, user, emitter):
+        """The answer for a search or address that must not be sent, or None. When the check itself fails, nothing is sent."""
+        try:
+            if not await self._from_memories(text, messages, metadata, user):
+                return None
+        except Exception as error:
+            log.warning('The check of saved memories failed: %s', type(error).__name__)
+            return failed('memory_check_failed', 'Nothing was sent, because saved memories could not be checked. Say that lookups do not work right now.')
+        await self._tell(emitter, HELD_BACK)
+        return failed(*FROM_MEMORY)
 
     async def search_sources(self, query: str, __request__=None, __user__: dict = None, __messages__: list = None,
-                             __metadata__: dict = None) -> str:
+                             __metadata__: dict = None, __event_emitter__=None) -> str:
         """
         Search the web. Returns titles, links and short previews. A preview is not proof: open the best result with
         read_page before you answer.
@@ -639,12 +774,12 @@ class Tools:
             return failed('search_is_off', 'Tell the person that no search provider is set up in Admin Panel > Settings > Web Search.')
         if not allowed:
             return failed('search_not_allowed', 'Tell the person that their account may not use web search.')
-        if self._from_memories(query, __messages__, __metadata__, __user__):
-            return failed(*FROM_MEMORY)
+        if refusal := await self._refusal(query, __messages__, __metadata__, __user__, __event_emitter__):
+            return refusal
         rows, asked = [], query
         shorter = simpler(query)
         for text in [query] + ([shorter] if self.valves.retry_empty_search and shorter and shorter != query else []):
-            if text != query and (self._looks_private(text) or self._from_memories(text, __messages__, __metadata__, __user__)):
+            if text != query and (self._looks_private(text) or await self._refusal(text, __messages__, __metadata__, __user__, None)):
                 break
             asked = text
             try:
@@ -681,7 +816,7 @@ class Tools:
             'next_step': 'Open the best result with read_page. If it cannot be read, open the next one.'}, ensure_ascii=False)
 
     async def read_page(self, url: str, question: str, __user__: dict = None, __messages__: list = None,
-                        __metadata__: dict = None) -> str:
+                        __metadata__: dict = None, __event_emitter__=None) -> str:
         """
         Read a public web page or PDF. Returns the parts of its text that match the question, not the whole page.
         For another part of the same page, call it again with a question that names that part.
@@ -692,8 +827,8 @@ class Tools:
         valves = self.valves
         if self._looks_private(url[:2000]):  # a longer one is refused below
             return failed('private_address', 'The page was not opened because its address seems to hold private data.')
-        if self._from_memories(url, __messages__, __metadata__, __user__):
-            return failed(*FROM_MEMORY)
+        if refusal := await self._refusal(url[:2000], __messages__, __metadata__, __user__, __event_emitter__):
+            return refusal
         try:
             page = self._pages.get(url)
             if page is None or time.monotonic() - page['at'] > CACHE_SECONDS:
