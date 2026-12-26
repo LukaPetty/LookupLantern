@@ -1,0 +1,7 @@
+# Only for running the tests. Open WebUI 0.12.5 already brings these versions.
+aiohttp==3.14.5
+beautifulsoup4==4.14.3
+lxml==6.1.1
+pydantic>=2
+pypdf==6.21.2
+tzdata

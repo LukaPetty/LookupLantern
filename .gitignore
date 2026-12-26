@@ -1,0 +1,16 @@
+# settings and secrets
+.env*
+*.env
+secrets/
+*.key
+*.pem
+*_token
+# exports and databases of the app
+*.json
+*.db
+# Python and logs
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
