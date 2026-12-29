@@ -176,7 +176,7 @@ Version 0.1.0 of both files was installed by these steps in one empty Open WebUI
 - real memory add-ons (a small stand-in was used), other filters, and tools that ask for approval first
 - many people using it at once
 
-Part of a home AI called Myka. [How Myka fits together](https://github.com/LukaPetty/myka) shows the whole setup.
+Part of a home AI called Myka. [How Myka fits together](https://github.com/Myka-ai-dev/myka) shows the whole setup.
 
 ## License
 
